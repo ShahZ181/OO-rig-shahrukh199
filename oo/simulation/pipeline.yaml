@@ -1,0 +1,22 @@
+# pipeline.yaml
+pipelines:
+  chat_pipeline:
+    flow: [llm_generator, postproc, ue5]
+    triggers:
+      user_prompt: llm_generator
+      generate: llm_generator
+    
+    data_types:
+      llm_generator: 
+        input: user_prompt
+        output: raw_text
+      postproc:
+        input: raw_text
+        output: clean_text
+      ue5:
+        input: clean_text
+        output: display
+
+# Future pipelines can be added here
+# voice_pipeline:
+#   flow: [speech_to_text, llm_generator, tts, ue5]

@@ -1,0 +1,36 @@
+# manager.yaml - Worker and rig configuration
+endpoint_pubsub : "tcp://*:4557"   # Broker -> UE streams
+endpoint_router : "tcp://*:4000"   # UE <-> workers commands
+
+workers:
+  llm_generator:                   # LLM inference worker
+    cmd : "python workers/llm_generator.py --model $MODELS_ROOT/gemma-3-27b-it-exl2-6.0bpw"
+    rig : "localhost"              # Change to actual rig hostname for multi-rig
+    env :
+      WORKER_ID : "llm_generator"
+
+  postproc:                        # Text post-processing worker
+    cmd : "python workers/text_postproc.py"
+    rig : "localhost"              # Change to actual rig hostname for multi-rig
+    env :
+      WORKER_ID : "postproc"
+
+# Example for multi-rig setup:
+# workers:
+#   llm_generator:
+#     cmd : "python workers/llm_generator.py --model $MODELS_ROOT/your-model"
+#     rig : "ml-rig-01"
+#     env :
+#       WORKER_ID : "llm_generator"
+#
+#   postproc:
+#     cmd : "python workers/text_postproc.py"
+#     rig : "ml-rig-02"
+#     env :
+#       WORKER_ID : "postproc"
+#
+#   tts:
+#     cmd : "python workers/tts_worker.py"
+#     rig : "ml-rig-03"
+#     env :
+#       WORKER_ID : "tts"
