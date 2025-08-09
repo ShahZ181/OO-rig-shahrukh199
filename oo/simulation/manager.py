@@ -1,4 +1,4 @@
-# manager.py - Smart Pipeline Manager with Auto-Routing
+# manager.py - FINAL FIX: Correct status message handling
 import subprocess
 import yaml
 import zmq
@@ -30,7 +30,20 @@ class PipelineRouter:
     def __init__(self):
         self.pipelines = PIPELINES["pipelines"]
         self.active_flows = {}  # Track message flows
+        self.known_workers = set(CFG["workers"].keys())  # Track valid worker IDs
+        self.known_clients = {"ue_client", "test_client"}  # Known client IDs
+        
         print(f"[Router] Initialized with pipelines: {list(self.pipelines.keys())}")
+        print(f"[Router] Known workers: {self.known_workers}")
+        print(f"[Router] Known clients: {self.known_clients}")
+        
+    def is_client(self, sender_id: str) -> bool:
+        """Check if sender is a client (UE5, test client) vs worker"""
+        return sender_id in self.known_clients or sender_id.endswith("_client")
+    
+    def is_worker(self, sender_id: str) -> bool:
+        """Check if sender is a known worker"""
+        return sender_id in self.known_workers
         
     def get_next_worker(self, pipeline_name: str, current_worker: str) -> str:
         """Get next worker in pipeline flow"""
@@ -71,6 +84,21 @@ class PipelineRouter:
 
 # Initialize pipeline router
 router_logic = PipelineRouter()
+
+# Track connected workers
+connected_workers = set()
+
+def update_worker_status(worker_id: str, status: str):
+    """Update worker connection status"""
+    global connected_workers
+    if status == "ready":
+        connected_workers.add(worker_id)
+        print(f"[Manager] ✓ Worker {worker_id} connected and ready")
+    elif status == "disconnected":
+        connected_workers.discard(worker_id)
+        print(f"[Manager] ✗ Worker {worker_id} disconnected")
+    
+    print(f"[Manager] Status: {len(connected_workers)} workers connected: {list(connected_workers)}")
 
 # 1. PUB (Broker -> UE)
 pub = CTX.socket(zmq.PUB)
@@ -119,6 +147,13 @@ def ssh_launch(rig, cmd, env):
         print(f"[Manager] SSH launch failed: {e}")
         return None
 
+def bind_to_connect_address(bind_addr: str, target_host: str = "localhost") -> str:
+    """Convert a bind address (tcp://*:port) to a connect address (tcp://host:port)"""
+    if bind_addr.startswith("tcp://*:"):
+        port = bind_addr.split(":")[-1]
+        return f"tcp://{target_host}:{port}"
+    return bind_addr
+
 # Boot all workers
 print("[Manager] Launching workers...")
 launched_workers = []
@@ -126,8 +161,17 @@ launched_workers = []
 for name, worker_config in CFG["workers"].items():
     try:
         env = worker_config.get("env", {})
-        env["ROUTER_ENDPOINT"] = CFG["endpoint_router"]  
-        env["PUB_ENDPOINT"] = CFG["endpoint_pubsub"]
+        
+        # Convert bind addresses to connect addresses for workers
+        router_endpoint = bind_to_connect_address(CFG["endpoint_router"])
+        pub_endpoint = bind_to_connect_address(CFG["endpoint_pubsub"])
+        
+        env["ROUTER_ENDPOINT"] = router_endpoint
+        env["PUB_ENDPOINT"] = pub_endpoint
+        
+        print(f"[Manager] Worker {name} will connect to:")
+        print(f"  ROUTER: {router_endpoint}")
+        print(f"  PUB: {pub_endpoint}")
         
         rig = worker_config.get("rig", "localhost")
         cmd = worker_config.get("cmd", "")
@@ -143,50 +187,93 @@ for name, worker_config in CFG["workers"].items():
 
 print(f"[Manager] Successfully launched {len(launched_workers)}/{len(CFG['workers'])} workers")
 
-# Smart message routing function
+# FINAL FIX: Smart message routing function with proper status handling
 def route_message(sender: bytes, message_data: dict):
-    """Route message based on pipeline configuration"""
+    """Route message based on pipeline configuration - FINAL FIXED VERSION"""
     try:
-        # Determine pipeline (default to chat_pipeline)
+        sender_str = sender.decode()
         pipeline_name = message_data.get("pipeline", "chat_pipeline")
         message_type = message_data.get("cmd", "generate")
         
-        # If this is from UE5, find starting worker
-        if sender == b"ue_client":
-            next_worker = router_logic.get_trigger_worker(pipeline_name, message_type)
-            print(f"[Router] UE5 -> {next_worker} (trigger: {message_type})")
-            
-        # If this is from a worker, find next in pipeline
-        else:
-            current_worker = sender.decode()
-            next_worker = router_logic.get_next_worker(pipeline_name, current_worker)
+        print(f"[Router] Received from {sender_str}: {message_type}")
         
-        # Route to next destination
-        if next_worker == "ue5":
-            # Send to UE5 via PUB stream
-            header = {
-                "v": 1, 
-                "type": "pipeline.result", 
-                "ts": time.time(),
-                "pipeline": pipeline_name
-            }
+        # FIRST: Handle status messages (worker_ready, worker_status, etc.)
+        if message_type in ["worker_ready", "worker_status"]:
+            status = message_data.get("status", "ready")
+            print(f"[Router] Status message from {sender_str}: {status}")
+            update_worker_status(sender_str, status)
+            return  # Don't route status messages through pipeline
+        
+        # SECOND: Handle regular pipeline messages
+        if router_logic.is_client(sender_str):
+            # This is a message FROM a client (UE5, test client)
+            # Find the starting worker based on trigger
+            next_worker = router_logic.get_trigger_worker(pipeline_name, message_type)
+            print(f"[Router] Client {sender_str} -> {next_worker} (trigger: {message_type})")
             
-            pub.send_json(header, flags=zmq.SNDMORE)
-            pub.send_string(json.dumps(message_data))
-            print(f"[Router] Streamed result to UE5")
+            # Route to starting worker
+            if next_worker in connected_workers:
+                router.send_multipart([
+                    next_worker.encode(),
+                    b"",
+                    json.dumps(message_data).encode()
+                ])
+                print(f"[Router] ✓ Routed to worker: {next_worker}")
+            else:
+                print(f"[Router] ✗ Worker {next_worker} not connected")
+                print(f"[Router] Available workers: {list(connected_workers)}")
+                
+                # Send error to client
+                error_data = {
+                    "error": f"Worker {next_worker} not available",
+                    "available_workers": list(connected_workers),
+                    "seq": message_data.get("seq", 0)
+                }
+                header = {"v": 1, "type": "pipeline.error", "ts": time.time()}
+                pub.send_json(header, flags=zmq.SNDMORE)
+                pub.send_string(json.dumps(error_data))
+        
+        elif router_logic.is_worker(sender_str):
+            # This is a result FROM a worker
+            # Find next worker in pipeline flow
+            next_worker = router_logic.get_next_worker(pipeline_name, sender_str)
             
+            if next_worker == "ue5":
+                # End of pipeline - stream to UE5 via PUB
+                header = {
+                    "v": 1, 
+                    "type": "pipeline.result", 
+                    "ts": time.time(),
+                    "pipeline": pipeline_name,
+                    "final_worker": sender_str
+                }
+                
+                pub.send_json(header, flags=zmq.SNDMORE)
+                pub.send_string(json.dumps(message_data))
+                print(f"[Router] ✓ Streamed final result to UE5 from {sender_str}")
+                
+            else:
+                # Send to next worker in pipeline
+                if next_worker in connected_workers:
+                    router.send_multipart([
+                        next_worker.encode(),
+                        b"",
+                        json.dumps(message_data).encode()
+                    ])
+                    print(f"[Router] ✓ Routed {sender_str} -> {next_worker}")
+                else:
+                    print(f"[Router] ✗ Next worker {next_worker} not connected")
+                    print(f"[Router] Available workers: {list(connected_workers)}")
+        
         else:
-            # Send to next worker via ROUTER
-            router.send_multipart([
-                next_worker.encode(),
-                b"",
-                json.dumps(message_data).encode()
-            ])
-            print(f"[Router] Routed to worker: {next_worker}")
+            print(f"[Router] Unknown sender: {sender_str} (not client or known worker)")
             
     except Exception as e:
         print(f"[Router] Routing error: {e}")
-        # On error, try to send to UE5
+        import traceback
+        traceback.print_exc()
+        
+        # On error, try to send error to UE5
         try:
             header = {"v": 1, "type": "pipeline.error", "ts": time.time()}
             error_data = {"error": str(e), "original_message": message_data}
@@ -203,10 +290,13 @@ def smart_pump():
     
     print("[Manager] Smart router started - listening for messages...")
     
+    # Status reporting timer
+    last_status_time = time.time()
+    
     while True:
         try:
-            # Poll with timeout to allow for graceful shutdown
-            socks = dict(poll.poll(1000))  # 1 second timeout
+            # Poll with timeout to allow for periodic status reports
+            socks = dict(poll.poll(5000))  # 5 second timeout
             
             if router in socks:
                 # Receive message: [sender_id, empty, message_data]
@@ -216,12 +306,19 @@ def smart_pump():
                     sender = frames[0]
                     message_data = json.loads(frames[2])
                     
-                    print(f"[Router] Received from {sender.decode()}: {message_data.get('cmd', 'unknown')}")
-                    
                     # Route the message
                     route_message(sender, message_data)
                 else:
                     print(f"[Router] Invalid message format: {len(frames)} frames")
+            
+            # Periodic status report
+            current_time = time.time()
+            if current_time - last_status_time > 10:  # Every 10 seconds
+                if connected_workers:
+                    print(f"[Manager] Status: {len(connected_workers)} workers connected: {list(connected_workers)}")
+                else:
+                    print(f"[Manager] Status: No workers connected yet...")
+                last_status_time = current_time
                     
         except KeyboardInterrupt:
             print("[Manager] Shutting down...")

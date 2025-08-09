@@ -1,4 +1,4 @@
-# workers/base_worker.py - Robust base worker class
+# workers/base_worker.py - FIXED: Corrected connection logic
 import os
 import zmq
 import json
@@ -47,6 +47,8 @@ class BaseWorker:
     def connect(self) -> bool:
         """Attempt to connect to manager with robust error handling"""
         try:
+            print(f"[{self.worker_id}] Connection attempt {self.connection_attempts + 1}")
+            
             # Clean up existing connections
             self._cleanup_sockets()
             
@@ -67,27 +69,34 @@ class BaseWorker:
             
             self.dealer_socket.connect(self.router_endpoint)
             
-            # Test connection by sending a heartbeat
+            # FIXED: Send worker_ready message without checking is_connected first
             test_msg = {
                 "cmd": "worker_ready",
                 "worker_id": self.worker_id,
                 "timestamp": time.time()
             }
             
-            if self._safe_send_to_manager(test_msg):
+            # Send the message directly without _safe_send_to_manager
+            try:
+                message = json.dumps(test_msg).encode()
+                self.dealer_socket.send_multipart([b"", message])
+                
+                # Mark as connected immediately - manager doesn't send ACKs
                 self.is_connected = True
                 self.connection_attempts = 0
                 self.retry_delay = 1.0
                 print(f"[{self.worker_id}] ✓ Connected successfully!")
                 return True
-            else:
-                raise Exception("Failed to send test message")
+                
+            except Exception as send_error:
+                print(f"[{self.worker_id}] Failed to send worker_ready: {send_error}")
+                raise send_error
                 
         except Exception as e:
             self.is_connected = False
             self.connection_attempts += 1
             
-            print(f"[{self.worker_id}] Connection attempt {self.connection_attempts} failed: {e}")
+            print(f"[{self.worker_id}] Connection failed: {e}")
             
             if self.connection_attempts >= self.max_connection_attempts:
                 print(f"[{self.worker_id}] Max connection attempts reached. Giving up.")
@@ -117,7 +126,8 @@ class BaseWorker:
     
     def _safe_send_to_manager(self, data: Dict[str, Any]) -> bool:
         """Safely send message to manager with error handling"""
-        if not self.dealer_socket or not self.is_connected:
+        if not self.dealer_socket:
+            print(f"[{self.worker_id}] No dealer socket available")
             return False
         
         try:
@@ -209,7 +219,7 @@ class BaseWorker:
         Args:
             process_message_callback: Function that takes (message_dict) and processes it
         """
-        print(f"[{self.worker_id}] Starting main loop...")
+        print(f"[{self.worker_id}] Starting optimized main loop...")
         
         consecutive_errors = 0
         max_consecutive_errors = 10
